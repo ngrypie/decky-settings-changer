@@ -1,0 +1,10 @@
+{
+  "name": "Decky Settings Changer",
+  "author": "s.golovkin",
+  "flags": ["debug"],
+  "api_version": 1,
+  "publish": {
+    "tags": ["settings", "automation", "steam-deck"],
+    "description": "Automatically switches game config files between saved presets based on power profile (battery, AC, eGPU) without delaying game launch."
+  }
+}
