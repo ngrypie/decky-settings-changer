@@ -185,7 +185,7 @@ class PresetStore:
     ) -> List[dict]:
         """Restore every file saved for a game's preset.
 
-        Returns per-file apply results (see plugin._build_analysis consumers):
+        Returns per-file apply results:
         {"dest", "status": applied|missing|error, "changed", ...}.
         When skip_scan is True, legacy presets without a manifest are skipped
         (they would need a filesystem scan) — the caller should schedule a

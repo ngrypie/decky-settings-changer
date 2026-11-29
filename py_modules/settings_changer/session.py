@@ -15,7 +15,6 @@ Launch design (no launch lag, no wrapper):
 """
 
 import asyncio
-import hashlib
 import time
 from typing import Optional
 
@@ -31,6 +30,13 @@ class GameSession:
         self._plugin = plugin
         self.active_app: Optional[str] = None
         self.session_started: bool = False
+        self._session_start: Optional[float] = None
+
+    # A session younger than this cannot be "stale": Steam fires duplicate
+    # launch signals (action start + task change) within milliseconds, and
+    # the game process does not exist yet at that point.  A genuine
+    # relaunch (after a crash/kill) only arrives seconds to minutes later.
+    FRESH_SESSION_SECONDS = 10.0
 
     # --- Running game detection ---------------------------------------------------
 
@@ -45,6 +51,11 @@ class GameSession:
     async def check_stale(self):
         """Reset the session if the game process is gone but no end event came."""
         if not self.session_started:
+            return
+        if (
+            self._session_start is not None
+            and time.monotonic() - self._session_start < self.FRESH_SESSION_SECONDS
+        ):
             return
         detected = self._plugin.steam._detect_running_steam_app()
         if detected is None:
@@ -66,6 +77,11 @@ class GameSession:
         if self.active_app and self.active_app != app_id:
             await self._end_session(self.active_app)
 
+        # Same app, but the process is gone (killed/crashed without an end
+        # event): reset the stale session so this launch gets a fresh apply
+        # and a fresh launch_screen_info emission.
+        await self.check_stale()
+
         # Dedup by session state (not by time window): a quick relaunch right
         # after a proper end event always gets a fresh apply.
         if self.active_app == app_id and self.session_started:
@@ -84,6 +100,7 @@ class GameSession:
 
         if not self._plugin.is_game_enabled(app_id):
             decky.logger.info(f"Game {app_id} is not tracked — skipping preset apply")
+            await self._emit_launch_info(app_id, enabled=False)
             await self._emit_game_state()
             return {
                 "restoredCount": 0,
@@ -94,19 +111,18 @@ class GameSession:
         # Snapshot the config as the user left it, BEFORE any of our writes.
         self._plugin.presets.capture_cloud_ref(app_id, self._plugin.current_profile)
         self.session_started = True
+        self._session_start = time.monotonic()
 
         # Apply presets WITHOUT filesystem scanning (manifest only — instant).
-        restored, files = await self._apply_with_registry(
+        restored, _files = await self._apply_with_registry(
             app_id, self._plugin.current_profile, skip_scan=True
         )
 
         # Schedule a background scan so the NEXT launch is fully
         # manifest-based and doesn't need to scan at all.
-        self._plugin.spawn_task(self._background_scan(app_id), "config-scan")
+        self._plugin.spawn_once(self._background_scan(app_id), "config-scan")
 
-        await self._emit_applied(
-            app_id, self._plugin.current_profile, restored, "launch", files
-        )
+        await self._emit_launch_info(app_id, enabled=True)
         await self._emit_game_state()
         return {
             "restoredCount": restored,
@@ -184,11 +200,8 @@ class GameSession:
             decky.logger.info(
                 f"Applying preset for game {app_id}, profile: {self._plugin.current_profile}"
             )
-            restored, files = await self._apply_with_registry(
+            await self._apply_with_registry(
                 app_id, self._plugin.current_profile, skip_scan=True
-            )
-            await self._emit_applied(
-                app_id, self._plugin.current_profile, restored, "power-change", files
             )
         except Exception as e:
             decky.logger.error(f"Error switching config for game {app_id}: {e}")
@@ -209,8 +222,8 @@ class GameSession:
         """Restore the pre-session config after the game exits."""
         decky.logger.info(f"Game ended: {app_id}")
         self.session_started = False
+        self._session_start = None
         self.active_app = None
-        self._plugin._notified_app = None
 
         try:
             restored = self._plugin.presets.restore_cloud_ref(app_id)
@@ -299,13 +312,9 @@ class GameSession:
                 "restoredCount": 0,
                 "error": "No game is running",
             }
-        restored, files = await self._apply_with_registry(
+        restored, _files = await self._apply_with_registry(
             game_id, self._plugin.current_profile, skip_scan=False
         )
-        analysis = await self._build_analysis(
-            game_id, self._plugin.current_profile, "manual", files
-        )
-        await self._plugin._emit_analysis(analysis)
         return {
             "success": restored > 0,
             "restoredCount": restored,
@@ -314,126 +323,30 @@ class GameSession:
             "error": None if restored > 0 else "No saved preset for this profile",
         }
 
-    # --- Analysis ------------------------------------------------------------------------------
+    # --- Launch screen info emission ---------------------------------------------------------------
 
-    async def _emit_applied(
-        self, app_id: str, profile: str, restored: int, stage: str, files: list
-    ):
-        """Notify the frontend that a preset was applied (throttled per session)."""
-        try:
-            p = self._plugin
-            if p._notified_app == app_id:
-                return
-            loop = asyncio.get_running_loop()
-            now = loop.time()
-            if p._last_notice is not None and now - p._last_notice < 3.0:
-                return
-            p._last_notice = now
-            p._notified_app = app_id
-            analysis = await self._build_analysis(app_id, profile, stage, files)
-            await p._emit_analysis(analysis)
-        except Exception as e:
-            decky.logger.error(f"Failed to emit apply analysis: {e}")
+    async def _emit_launch_info(self, app_id: str, enabled: bool):
+        """Push the launch-screen label info to the frontend.
 
-    async def _build_analysis(
-        self,
-        app_id: str,
-        profile: str,
-        source: str,
-        files: list,
-    ) -> dict:
-        """Turn per-file apply results into a short on-device verdict."""
-        total = len(files)
-        changed = sum(1 for f in files if f.get("changed"))
-        failed = [f for f in files if f.get("status") == "error"]
-        missing = [f for f in files if f.get("status") == "missing"]
-
-        if not files:
-            verdict_code = "verdict_no_preset"
-            verdict_args = {"profile": profile.upper()}
-        elif failed:
-            verdict_code = "verdict_write_error"
-            verdict_args = {"failed": len(failed), "total": total}
-        elif all(f.get("status") == "missing" for f in files):
-            verdict_code = "verdict_files_missing"
-            verdict_args = {}
-        elif changed:
-            verdict_code = "verdict_applied"
-            verdict_args = {}
-        elif all(
-            f.get("source_md5") and f.get("source_md5") == f.get("before_md5")
-            for f in files
-        ):
-            verdict_code = "verdict_already"
-            verdict_args = {}
-        else:
-            verdict_code = "verdict_not_applied"
-            verdict_args = {}
-
-        diagnosis = await asyncio.to_thread(self._preset_diagnosis, app_id)
-        return {
-            "appId": app_id,
-            "profile": profile,
-            "source": source,
-            "verdict_code": verdict_code,
-            "verdict_args": verdict_args,
-            "diagnosis_code": diagnosis["code"],
-            "diagnosis_args": diagnosis["args"],
-            "total": total,
-            "failed": len(failed),
-            "missing": sum(1 for f in files if f.get("status") == "missing"),
-            "files": files,
-            "ts": time.time(),
-        }
-
-    def _preset_diagnosis(self, app_id: str) -> dict:
-        """Machine-readable diagnosis of whether the presets differ.
-
-        Synchronous on purpose: it reads files and is only ever called via
-        asyncio.to_thread.
+        `enabled` mirrors the tracking state: the label only makes sense when
+        the plugin actually manages the game's presets, so untracked launches
+        tell the frontend to stay quiet.  `launch_text` carries the current
+        toggle state so the frontend gate is authoritative (backend prefs are
+        the single source of truth).
         """
-        if not app_id:
-            return {"code": "", "args": {}}
-        digests: dict[str, str] = {}
-        for prof in constants.PROFILES:
-            profile_dir = self._plugin.presets.profile_dir(app_id, prof)
-            if not profile_dir.exists():
-                continue
-            manifest = self._plugin.presets.load_manifest(profile_dir)
-            if not manifest:
-                continue
-            items = []
-            for dest_name, original_path in manifest.items():
-                saved_file = profile_dir / dest_name
-                h = (
-                    self._plugin.presets._file_md5(str(saved_file)) or "none"
-                    if saved_file.exists()
-                    else "missing"
-                )
-                items.append(f"{original_path}:{h}")
-            digests[prof] = hashlib.md5("|".join(sorted(items)).encode()).hexdigest()
-
-        if not digests:
-            return {"code": "diagnosis_none", "args": {}}
-        uniq = set(digests.values())
-        names = "/".join(p.upper() for p in digests)
-        if len(digests) >= 2 and len(uniq) == 1:
-            sample_dir = self._plugin.presets.profile_dir(
-                app_id, self._plugin.current_profile
+        try:
+            await decky.emit(
+                "launch_screen_info",
+                {
+                    "appId": app_id,
+                    "profile": self._plugin.current_profile,
+                    "enabled": bool(enabled),
+                    "launch_text": self._plugin._launch_text_enabled(),
+                    "ts": time.time(),
+                },
             )
-            if not sample_dir.exists():
-                sample_dir = self._plugin.presets.profile_dir(app_id, list(digests)[0])
-            sample = [
-                p.rsplit("/", 1)[-1] for p in list(self._plugin.presets.load_manifest(sample_dir).values())[:6]
-            ]
-            return {
-                "code": "diagnosis_identical",
-                "args": {"names": names, "files": ", ".join(sample)},
-            }
-        if len(digests) == 1:
-            only = list(digests)[0].upper()
-            return {"code": "diagnosis_only_one", "args": {"only": only}}
-        return {"code": "diagnosis_differ", "args": {"names": names}}
+        except Exception as e:
+            decky.logger.error(f"Failed to emit launch_screen_info: {e}")
 
     # --- Game state emission ---------------------------------------------------------------------
 

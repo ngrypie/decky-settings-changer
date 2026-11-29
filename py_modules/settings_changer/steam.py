@@ -107,9 +107,20 @@ class SteamUtils:
     def get_game_name(self, app_id: str) -> Optional[str]:
         """Get the display name for a game by its AppID.
 
-        The search is anchored to the app's own block in the ACF (the block
-        that starts with the appid key), so an unrelated "name" key elsewhere
-        in the file can never win.
+        The search is anchored to the app's own "appid" entry in the ACF
+        (the key/value pair that identifies the app), so an unrelated "name"
+        key elsewhere in the file can never win.
+
+        ACF layout:
+
+            "AppState"
+            {
+                "appid"    "1091500"
+                "name"     "Cyberpunk 2077"
+                ...
+            }
+
+        i.e. the app id is the VALUE of the "appid" key, not a block header.
         """
         try:
             app_id = str(app_id)
@@ -125,7 +136,9 @@ class SteamUtils:
                 except OSError:
                     continue
 
-                block_start = re.search(rf'"{re.escape(app_id)}"\s*\{{', content)
+                block_start = re.search(
+                    rf'"appid"\s*"{re.escape(app_id)}"', content
+                )
                 if not block_start:
                     continue
                 # The name key lives in the first lines of the block.

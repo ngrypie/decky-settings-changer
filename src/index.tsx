@@ -90,31 +90,6 @@ interface GameConfig {
   egpu: string[];
 }
 
-interface AnalysisFile {
-  dest: string;
-  status: "applied" | "missing" | "error";
-  changed: boolean;
-  error?: string;
-  source_md5?: string | null;
-  before_md5?: string | null;
-  after_md5?: string | null;
-}
-
-interface ApplyAnalysis {
-  appId: string;
-  profile: Profile;
-  source: string;
-  verdict_code: string;
-  verdict_args: Record<string, string | number>;
-  diagnosis_code: string;
-  diagnosis_args: Record<string, string | number>;
-  total: number;
-  failed: number;
-  missing: number;
-  files: AnalysisFile[];
-  ts: number;
-}
-
 interface BeforeLaunchResult {
   restoredCount: number;
   profile: Profile;
@@ -140,7 +115,15 @@ interface ApplyResult {
 }
 
 interface Prefs {
-  notify: boolean;
+  launch_text: boolean;
+}
+
+interface LaunchScreenInfo {
+  appId: string;
+  profile: Profile;
+  enabled: boolean;
+  launch_text: boolean;
+  ts: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -159,7 +142,10 @@ const setGameEnabled = callable<
   { appId: string; enabled: boolean }
 >("set_game_enabled");
 const getPrefs = callable<[], Prefs>("get_prefs");
-const setNotifyPref = callable<[enabled: boolean], Prefs>("set_notify");
+const setLaunchTextPref = callable<
+  [enabled: boolean],
+  { launch_text: boolean }
+>("set_launch_text");
 const deleteProfile = callable<[appId: string, profile: Profile], void>("delete_profile");
 const deleteGame = callable<[appId: string], void>("delete_game");
 const clearAllPresets = callable<[], { success: boolean; removed?: number }>("clear_all_presets");
@@ -208,6 +194,7 @@ const STRINGS: Record<Lang, Record<string, string>> = {
     saveConfig: "Сохранить настройки",
     applyProfile: "Применить профиль",
     saveFailed: "Не удалось сохранить: {error}",
+    applyFailed: "Не удалось применить пресет",
 
     noGames: "Нет отслеживаемых игр",
     noGamesHint: "Запустите игру и нажмите «Сохранить настройки» — игра появится в этом списке",
@@ -215,8 +202,11 @@ const STRINGS: Record<Lang, Record<string, string>> = {
     deleteProfileConfirm: "Удалить пресет профиля {profile} для игры {name}?",
     deleteGameConfirm: "Удалить все пресеты для игры {name}?",
 
-    notify: "Уведомления",
-    notifyHint: "Показывать уведомление при автоматическом применении пресета",
+    launchText: "Индикация на экране запуска",
+    launchTextHint:
+      "Внедряется в DOM-дерево экрана запуска игры, чтобы отобразить текущий шаблон настроек графики (для отслеживаемых игр)",
+    launchPresetText:
+      "В этой игре будет использоваться шаблон настроек графики: {profile}",
     clearAll: "Удалить все пресеты",
     clearAllConfirm: "Удалить все сохранённые пресеты для всех игр? Действие нельзя отменить.",
 
@@ -248,7 +238,6 @@ const STRINGS: Record<Lang, Record<string, string>> = {
     clearedGame: "Настройки игры очищены",
     clearedAll: "Все сохранённые настройки очищены",
     clearFailed: "Не удалось очистить",
-    toastApplied: "Применён пресет",
     toastSaved: "Сохранён пресет",
   },
   en: {
@@ -270,6 +259,7 @@ const STRINGS: Record<Lang, Record<string, string>> = {
     saveConfig: "Save settings",
     applyProfile: "Apply profile",
     saveFailed: "Save failed: {error}",
+    applyFailed: "Failed to apply preset",
     appliedNone: "No saved preset for this profile",
 
     noGames: "No tracked games",
@@ -278,8 +268,11 @@ const STRINGS: Record<Lang, Record<string, string>> = {
     deleteProfileConfirm: "Delete the {profile} preset for {name}?",
     deleteGameConfirm: "Delete all presets for {name}?",
 
-    notify: "Notifications",
-    notifyHint: "Show a toast when a preset is applied automatically",
+    launchText: "Launch screen indicator",
+    launchTextHint:
+      "Injected into the DOM of the game launch screen to display the current graphics settings template (tracked games only)",
+    launchPresetText:
+      "This game will use the graphics settings template: {profile}",
     clearAll: "Delete all presets",
     clearAllConfirm:
       "All saved presets for all games will be deleted. This cannot be undone.",
@@ -312,7 +305,6 @@ const STRINGS: Record<Lang, Record<string, string>> = {
     clearedGame: "Game settings cleared",
     clearedAll: "All saved settings cleared",
     clearFailed: "Failed to clear",
-    toastApplied: "Preset applied",
     toastSaved: "Preset saved",
   },
 };
@@ -333,10 +325,233 @@ const profileName = (p: Profile): string => t(`profile${p[0].toUpperCase()}${p.s
 // Formatting helpers
 // ---------------------------------------------------------------------------
 
-// The notification flag is owned by the backend (prefs file). This mirror is
-// only for the apply_analysis toast listener, which fires outside React; it is
-// synced from getPrefs() on mount and by the settings toggle.
-const notifyRef = { current: true };
+// ---------------------------------------------------------------------------
+// Launch-screen preset label (module-level: must work with the panel closed)
+// ---------------------------------------------------------------------------
+// When a tracked game launches, Steam shows a full-screen layout-override
+// notification on the app page ("В этой игре будет использоваться изменённый
+// рекомендованный шаблон раскладки: <имя>"). With the toggle on we add one
+// centered line above its prompt text:
+//   "В этой игре будет использоваться шаблон настроек графики: <профиль>"
+//
+// Our bundle runs in Decky's hidden JS context, so the VISIBLE Big Picture
+// document is reached through the loader's window store (the same channel
+// the ProtonDB plugin uses):
+//   DFL.Router.WindowStore.GamepadUIMainWindowInstance.BrowserWindow.document
+// Pure DOM append to Steam's own panel — nothing on the launch path is ever
+// awaited or blocked.
+//
+//   info     — authoritative launch info emitted by the backend session
+//              (carries the current toggle state — backend prefs are the
+//              single source of truth)
+//   node     — the element we injected (null = not present)
+const launchScreenState = {
+  info: null as LaunchScreenInfo | null,
+  node: null as HTMLElement | null,
+};
+
+// The visible Big Picture document. Resolved on every call so it keeps
+// working across window recreations.
+function getBpDocument(): Document | null {
+  try {
+    const dfl = (
+      globalThis as {
+        DFL?: {
+          Router?: {
+            WindowStore?: {
+              GamepadUIMainWindowInstance?: {
+                BrowserWindow?: { document?: Document };
+                m_BrowserWindow?: { document?: Document };
+              };
+            };
+          };
+        };
+      }
+    ).DFL;
+    const inst = dfl?.Router?.WindowStore?.GamepadUIMainWindowInstance;
+    const bw = inst?.BrowserWindow ?? inst?.m_BrowserWindow;
+    return bw?.document ?? null;
+  } catch {
+    return null;
+  }
+}
+
+// The layout-override notification panel on the app page.
+//   primary  — the hashed root class (stable within a Steam build)
+//   fallback — the prompt text (RU/EN), walking up to the container that
+//              also holds the gamepad artwork; cheap XPath, gated on the
+//              app page route
+function findLayoutPanel(doc: Document): Element | null {
+  const byClass = doc.querySelector("div.TMbLxXO0hoY-");
+  if (byClass) return byClass;
+  if (!doc.location.href.includes("/routes/library/app/")) return null;
+  const xpath =
+    "//div[contains(text(),'шаблон раскладки')] | " +
+    "//span[contains(text(),'шаблон раскладки')] | " +
+    "//div[contains(text(),'recommended layout')] | " +
+    "//span[contains(text(),'recommended layout')]";
+  const hit = doc.evaluate(
+    xpath,
+    doc,
+    null,
+    XPathResult.FIRST_ORDERED_NODE_TYPE,
+    null
+  ).singleNodeValue as Element | null;
+  let node: Element | null = hit;
+  while (node && node !== doc.body) {
+    if (node.querySelector("svg")) return node;
+    node = node.parentElement;
+  }
+  return null;
+}
+
+// Fills the launch-screen label, rendering the profile name in bold: the
+// {profile} placeholder in the template is replaced by a <b> element, all
+// other parts stay plain text nodes.
+function fillLaunchTextNode(
+  node: HTMLElement,
+  doc: Document,
+  template: string,
+  profile: string,
+): void {
+  node.textContent = "";
+  template.split("{profile}").forEach((part, i) => {
+    if (i > 0) {
+      const bold = doc.createElement("b");
+      bold.textContent = profile;
+      node.appendChild(bold);
+    }
+    if (part) node.appendChild(doc.createTextNode(part));
+  });
+}
+
+function updateLaunchScreen(): void {
+  try {
+    const st = launchScreenState;
+    const info = st.info;
+    const show = info !== null && info.enabled && info.launch_text;
+    if (!show) {
+      if (st.node) {
+        st.node.remove();
+        st.node = null;
+      }
+      return;
+    }
+    const doc = getBpDocument();
+    const panel = doc ? findLayoutPanel(doc) : null;
+    if (!doc || !panel) {
+      if (st.node) {
+        st.node.remove();
+        st.node = null;
+      }
+      return;
+    }
+    const profile = profileName(info.profile);
+    const text = t("launchPresetText", { profile });
+    // The "launching..." status text; the label is inserted right above it,
+    // i.e. between it and the animated container that sits above.
+    const prompt =
+      panel.querySelector(".tev2Q-4jZFs-") ??
+      panel.querySelector(".M7Y4lgo6gPE-");
+    const parent = prompt?.parentElement ?? panel;
+    let node = st.node;
+    if (node && node.isConnected && node.parentElement === parent) {
+      if (node.textContent !== text) {
+        fillLaunchTextNode(node, doc, t("launchPresetText"), profile);
+      }
+      return;
+    }
+    node?.remove();
+    node = doc.createElement("div");
+    node.className = "dsc-launch-preset-text";
+    fillLaunchTextNode(node, doc, t("launchPresetText"), profile);
+    const style = node.style;
+    // In-flow element: no coordinates to track, the same layout pass that
+    // animates the container above pushes this label exactly like the
+    // status text below it. Centered with text-align, not flex: in a flex
+    // container the text node and the <b> profile name become separate
+    // flex items and the space between them is stripped.
+    style.width = "100%";
+    style.boxSizing = "border-box";
+    style.padding = "0 24px";
+    style.margin = "16px 0";
+    style.textAlign = "center";
+    style.overflowWrap = "anywhere";
+    style.opacity = "0";
+    style.transition = "opacity 400ms ease";
+    const view = doc.defaultView;
+    if (prompt && view) {
+      // Font copied from Steam's own prompt text so it scales with the UI.
+      const cs = view.getComputedStyle(prompt);
+      style.fontSize = cs.fontSize;
+      style.fontFamily = cs.fontFamily;
+      style.color = cs.color;
+      style.lineHeight = cs.lineHeight;
+    }
+    parent.insertBefore(node, prompt ?? null);
+    st.node = node;
+    // Fade in: two rAFs so the node paints once at opacity 0 first, which
+    // makes the transition actually run.
+    view?.requestAnimationFrame(() =>
+      view.requestAnimationFrame(() => {
+        node.style.opacity = "1";
+      })
+    );
+  } catch (error) {
+    console.error("launch screen label update failed:", error);
+  }
+}
+
+// Module-scope watcher: the launch screen appears while the Decky panel is
+// closed (often before it is ever opened), so the poll must not depend on
+// Content being mounted. Started once per bundle load, cleared in
+// onDismount.
+let launchScreenWatcher: number | null = null;
+// Set by Content() so the module-scope tick can keep the slot pinned while
+// our wrapper is attached. The Quick-Access popup detaches/reattaches the
+// plugin container without remounting, so a one-shot useLayoutEffect is not
+// reliable; re-asserting from the tick is cheap (a contains check).
+let dscTabsWrap: HTMLElement | null = null;
+
+function ensureTabsSlotFix(): void {
+  try {
+    const wrap = dscTabsWrap;
+    if (!wrap || !wrap.isConnected) return;
+    const doc = wrap.ownerDocument;
+    const rules =
+      ".dsc-tabs-wrap{overflow:hidden}" +
+      ".dsc-tabs-wrap>div{height:100%!important;min-height:0!important;max-height:100%!important;top:0!important}" +
+      ".dsc-slot-noscroll{overflow:hidden!important}";
+    const styleEl = doc.getElementById("dsc-tabs-style");
+    if (!styleEl || styleEl.textContent !== rules) {
+      const el = styleEl ?? doc.createElement("style");
+      el.id = "dsc-tabs-style";
+      el.textContent = rules;
+      if (!styleEl) doc.head.appendChild(el);
+    }
+    wrap
+      .closest<HTMLElement>('[id^="quickaccess_content_"]')
+      ?.classList.add("dsc-slot-noscroll");
+  } catch {
+    /* ignore */
+  }
+}
+
+function dscTick(): void {
+  updateLaunchScreen();
+  ensureTabsSlotFix();
+}
+dscTick();
+launchScreenWatcher = window.setInterval(dscTick, 400);
+
+// Module-scope listener on purpose: the launch screen is shown while the
+// Decky panel is closed, so this must not depend on Content being mounted.
+const onLaunchInfoEvent = (info: LaunchScreenInfo | null) => {
+  if (info) {
+    launchScreenState.info = info;
+  }
+};
+addEventListener("launch_screen_info", onLaunchInfoEvent);
 
 function confirmDialog(opts: {
   title: string;
@@ -366,7 +581,7 @@ function Content() {
   const [saving, setSaving] = useState(false);
   const [applying, setApplying] = useState(false);
   const [selectedGame, setSelectedGame] = useState<GameConfig | null>(null);
-  const [notify, setNotify] = useState(true);
+  const [launchText, setLaunchText] = useState(false);
   const [tab, setTab] = useState("game");
 
   const loadData = async (): Promise<GameConfig[]> => {
@@ -393,28 +608,16 @@ function Content() {
   useEffect(() => {
     const onPowerChanged = (ps: PowerState) => setPowerState(ps);
     const onGameChanged = (game: RunningGame | null) => setRunningGame(game);
-    const onAnalysisToast = (info: ApplyAnalysis) => {
-      if (!notifyRef.current) return;
-      toaster.toast({
-        title: t("toastApplied"),
-        body: String(info?.profile ?? "current").toUpperCase(),
-      });
-    };
     addEventListener<[PowerState]>("power_state_changed", onPowerChanged);
     addEventListener<[RunningGame | null]>("game_state_changed", onGameChanged);
-    addEventListener<[ApplyAnalysis]>("apply_analysis", onAnalysisToast);
 
     // The backend prefs file is the single source of truth for the
-    // notification flag — read it once, never stored locally.
+    // launch-screen toggle — read it once, never stored locally.
     getPrefs()
-      .then((p) => {
-        notifyRef.current = p.notify;
-        setNotify(p.notify);
-      })
+      .then((p) => setLaunchText(p.launch_text))
       .catch(() => {});
     loadData();
     return () => {
-      removeEventListener("apply_analysis", onAnalysisToast);
       removeEventListener("power_state_changed", onPowerChanged);
       removeEventListener("game_state_changed", onGameChanged);
     };
@@ -425,14 +628,12 @@ function Content() {
     try {
       const result = await saveCurrentConfig();
       if (result?.success) {
-        if (notifyRef.current) {
-          toaster.toast({
-            title: t("toastSaved"),
-            body: (result.profile ?? powerState?.profile ?? "current")
-              .toString()
-              .toUpperCase(),
-          });
-        }
+        toaster.toast({
+          title: t("toastSaved"),
+          body: (result.profile ?? powerState?.profile ?? "current")
+            .toString()
+            .toUpperCase(),
+        });
         await loadData();
       } else {
         toaster.toast({
@@ -454,8 +655,7 @@ function Content() {
     setApplying(true);
     try {
       const result = await applyCurrentProfile();
-      // The success toast comes from the apply_analysis event listener (so it
-      // respects the notifications toggle and never doubles up).
+      // No success toast by design: only save/track actions notify.
       if (!result?.success) {
         toaster.toast({
           title: t("applyFailed"),
@@ -486,21 +686,21 @@ function Content() {
     }
   };
 
-  const handleToggleNotify = async (checked: boolean) => {
-    // Optimistic update; the backend prefs file is the single source of truth.
-    notifyRef.current = checked;
-    setNotify(checked);
+  const handleToggleLaunchText = async (checked: boolean) => {
+    // Optimistic update; the backend prefs file is the single source of
+    // truth. The launch-screen label itself is gated on the toggle value
+    // carried by launch_screen_info (emitted per launch), so no local mirror
+    // is needed.
+    setLaunchText(checked);
     try {
-      const res = await setNotifyPref(checked);
-      notifyRef.current = res.notify;
-      setNotify(res.notify);
+      const res = await setLaunchTextPref(checked);
+      setLaunchText(res.launch_text);
     } catch (error) {
-      console.error("set_notify error:", error);
-      // Roll the mirror back to the backend value.
+      console.error("set_launch_text error:", error);
+      // Roll back to the backend value.
       try {
         const p = await getPrefs();
-        notifyRef.current = p.notify;
-        setNotify(p.notify);
+        setLaunchText(p.launch_text);
       } catch {
         /* keep the optimistic value */
       }
@@ -769,14 +969,14 @@ function Content() {
     <PanelSection title={t("tabSettings")}>
       <PanelSectionRow>
         <ToggleField
-          label={t("notify")}
-          checked={notify}
-          onChange={handleToggleNotify}
+          label={t("launchText")}
+          checked={launchText}
+          onChange={handleToggleLaunchText}
         />
       </PanelSectionRow>
       <PanelSectionRow>
         <div style={{ opacity: 0.8, fontSize: "0.85em" }}>
-          {t("notifyHint")}
+          {t("launchTextHint")}
         </div>
       </PanelSectionRow>
       <PanelSectionRow>
@@ -800,7 +1000,39 @@ function Content() {
   useLayoutEffect(() => {
     const root = tabsRef.current;
     if (!root) return;
+    dscTabsWrap = root;
+    // Steam's TabRowTabs root sizes itself against the VIEWPORT
+    // (height: calc(100vh - header) / 100vh). Inside the Decky Quick-Access
+    // popup that is taller than the quickaccess_content slot, so the root
+    // overflows our wrapper and the OUTER slot becomes scrollable — pressing
+    // Down then slides the whole panel (tab bar included) up under the popup
+    // toolbar. Pin the root to our wrapper instead; the absolutely-positioned
+    // content pane (inset: 0) then scrolls inside it and the tab bar stays
+    // fixed, exactly like on full Steam pages.
+    const doc = root.ownerDocument;
+    if (doc) {
+      // Always (re)write the text: the style element survives plugin
+      // reloads in the popup document, so a "create if missing" guard would
+      // silently keep stale rules from an older build.
+      let styleEl = doc.getElementById("dsc-tabs-style");
+      if (!styleEl) {
+        styleEl = doc.createElement("style");
+        styleEl.id = "dsc-tabs-style";
+        doc.head.appendChild(styleEl);
+      }
+      styleEl.textContent =
+        ".dsc-tabs-wrap{overflow:hidden}" +
+        ".dsc-tabs-wrap>div{height:100%!important;min-height:0!important;max-height:100%!important;top:0!important}" +
+        ".dsc-slot-noscroll{overflow:hidden!important}";
+    }
     const slot = root.closest<HTMLElement>('[id^="quickaccess_content_"]');
+    // Steam's focus manager scroll-intos-view the newly focused element in
+    // every scrollable ancestor. The slot (overflow-y: auto) still has a
+    // pixel or two of overflow from the height fit, which lets a focus move
+    // onto the tab row nudge the whole panel up under the popup header.
+    // Kill slot scrolling while our tab is mounted; the TabContentsScroll
+    // pane inside keeps doing the actual scrolling.
+    slot?.classList.add("dsc-slot-noscroll");
     const measure = () => {
       if (!slot) {
         setTabsHeight(Math.round(window.innerHeight * 0.6));
@@ -819,11 +1051,16 @@ function Content() {
     return () => {
       observer.disconnect();
       window.removeEventListener("resize", measure);
+      slot?.classList.remove("dsc-slot-noscroll");
     };
   }, []);
 
   return (
-    <div ref={tabsRef} style={{ position: "relative", height: tabsHeight }}>
+    <div
+      ref={tabsRef}
+      className="dsc-tabs-wrap"
+      style={{ position: "relative", height: tabsHeight }}
+    >
       <Tabs
         activeTab={tab}
         onShowTab={(next: string) => setTab(next)}
@@ -931,6 +1168,17 @@ export default definePlugin(() => {
     icon: <BsGpuCard />,
     onDismount() {
       console.log("Unloading");
+      if (launchScreenWatcher !== null) {
+        clearInterval(launchScreenWatcher);
+        launchScreenWatcher = null;
+      }
+      removeEventListener("launch_screen_info", onLaunchInfoEvent);
+      try {
+        launchScreenState.node?.remove();
+      } catch {
+        /* ignore */
+      }
+      launchScreenState.node = null;
       unregisterGameNotifications?.();
       unregisterGameActionStart?.();
       unregisterGameActionTask?.();

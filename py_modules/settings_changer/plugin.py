@@ -42,10 +42,6 @@ class Plugin:
         self.cloud_ref_profile: Optional[str] = None
         self.cloud_ref_dir: Optional[str] = None
 
-        # Analysis/notification throttling.
-        self._last_notice: Optional[float] = None
-        self._notified_app: Optional[str] = None
-
         # Background task bookkeeping.
         self._tasks: set[asyncio.Task] = set()
 
@@ -124,6 +120,22 @@ class Plugin:
                 decky.logger.error(f"Background task '{name}' crashed: {error!r}")
             else:
                 decky.logger.warning(f"Background task '{name}' exited unexpectedly")
+
+        task.add_done_callback(_on_done)
+        return task
+
+    def spawn_once(self, coro, name: str) -> asyncio.Task:
+        """Start a short-lived task (normal completion is expected)."""
+        task = asyncio.create_task(coro, name=name)
+        self._tasks.add(task)
+
+        def _on_done(completed: asyncio.Task):
+            self._tasks.discard(completed)
+            if completed.cancelled():
+                return
+            error = completed.exception()
+            if error is not None:
+                decky.logger.error(f"Task '{name}' failed: {error!r}")
 
         task.add_done_callback(_on_done)
         return task
@@ -250,24 +262,27 @@ class Plugin:
     async def get_prefs(self) -> dict:
         """RPC: user preferences. The backend prefs file is the single
         source of truth — the frontend never stores them locally."""
-        return {"notify": bool(self._load_prefs().get("notify", True))}
-
-    async def set_notify(self, enabled: bool) -> dict:
-        """RPC: enable/disable apply notifications."""
         prefs = self._load_prefs()
-        prefs["notify"] = bool(enabled)
+        return {
+            "launch_text": bool(prefs.get("launch_text", False)),
+        }
+
+    async def set_launch_text(self, enabled: bool) -> dict:
+        """RPC: enable/disable the preset label on Steam's launch screen."""
+        prefs = self._load_prefs()
+        prefs["launch_text"] = bool(enabled)
         self._save_prefs(prefs)
-        decky.logger.info(f"Apply notifications {'enabled' if enabled else 'disabled'}")
-        return {"notify": bool(enabled)}
+        decky.logger.info(
+            f"Launch-screen preset label {'enabled' if enabled else 'disabled'}"
+        )
+        return {"launch_text": bool(enabled)}
+
+    def _launch_text_enabled(self) -> bool:
+        """Launch-screen label toggle state (prefs file is the source of
+        truth; read fresh so launches always reflect the current setting)."""
+        return bool(self._load_prefs().get("launch_text", False))
 
     # --- Internal helpers ------------------------------------------------------------------------
-
-    async def _emit_analysis(self, analysis: dict):
-        """Push an apply analysis to the frontend (toast only)."""
-        try:
-            await decky.emit("apply_analysis", analysis)
-        except Exception as e:
-            decky.logger.error(f"Failed to emit apply_analysis: {e}")
 
     def _prefs_file(self) -> Path:
         return Path(decky.DECKY_PLUGIN_SETTINGS_DIR) / constants.PREFS_FILE_NAME
