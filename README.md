@@ -35,7 +35,9 @@ npm ci
 npm run build
 ```
 
-Then copy `main.py`, `plugin.json`, `py_modules/` and `dist/` into a plugin folder under `/home/deck/homebrew/plugins/` (e.g. `/home/deck/homebrew/plugins/SettingsChanger/`) and restart Decky Loader.
+Then copy `main.py`, `plugin.json`, `package.json`, `py_modules/` and `dist/` into a plugin folder under `/home/deck/homebrew/plugins/` (e.g. `/home/deck/homebrew/plugins/SettingsChanger/`) and restart Decky Loader.
+
+> **Note:** `package.json` must be present in the installed plugin folder. Decky Loader 4.x reads it to decide how to load the frontend bundle — without `"type": "module"` the ESM bundle is evaluated as legacy code and the plugin fails with `Unexpected token 'export'`.
 
 ## Usage
 
@@ -58,6 +60,7 @@ A built-in map covers the config locations of several popular titles (Cyberpunk 
 ```
 main.py                  # Decky plugin entry point
 plugin.json              # Decky plugin manifest
+package.json             # npm manifest; "type": "module" tells Decky Loader 4.x that the frontend bundle is ESM
 src/index.tsx            # Frontend (React + @decky/ui)
 py_modules/settings_changer/
   plugin.py              # Plugin facade, RPC surface, prefs & enabled-games storage
@@ -79,6 +82,14 @@ docs/                    # Screenshots
 npm install        # install dependencies
 npm run build      # build the frontend bundle into dist/
 ```
+
+### Building a release
+
+```bash
+scripts/build_release.sh
+```
+
+Installs dependencies, builds the frontend and produces `decky-settings-changer-<version>.zip` — the installable plugin package (`plugin.json`, `package.json`, `main.py`, `py_modules/`, `dist/`). Publish it as a GitHub release asset.
 
 The backend is plain Python (Decky API v1, no third-party dependencies); the frontend is TypeScript + React built with `@decky/rollup`.
 
