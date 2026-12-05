@@ -34,7 +34,7 @@ Install via the Decky Loader plugin store (or drop the release `.zip` into the D
 ### From source
 
 ```bash
-git clone https://github.com/<your-username>/decky-settings-changer.git
+git clone https://github.com/ngrypie/decky-settings-changer.git
 cd decky-settings-changer
 npm ci
 npm run build
