@@ -7,8 +7,6 @@ Play on battery with low/medium settings, docked with high settings, on an eGPU 
 ## Features
 
 - **Three power profiles** — `battery`, `ac`, `egpu`. The profile is computed live: eGPU connected → `egpu`, plugged in → `ac`, otherwise `battery`.
-- **No launch lag** — launch events are forwarded fire-and-forget; applying a preset is manifest-based (no filesystem scan at launch), so the Play button is never delayed. The preset is written before the game process reads its config.
-- **Live switching** — power/eGPU changes are observed via `udevadm monitor` (with a polling fallback); if the profile changes while a game is running, the matching preset is applied on the fly.
 - **Config file presets** — per game and per profile. Configs are discovered automatically (known paths for popular titles + a generic heuristic scanner over the game folder and the Proton prefix).
 - **Registry presets** — game-specific sections of the Proton `user.reg` are snapshotted and restored automatically, so registry-stored graphics settings follow the profile too.
 - **Safe by design** — before any preset is applied, the game's current configs are snapshotted and restored when the game exits, so Steam Cloud sync and your own settings are never clobbered.
@@ -20,7 +18,6 @@ Play on battery with low/medium settings, docked with high settings, on an eGPU 
 
 1. **Power monitoring** — the backend watches `/sys/class/power_supply` for the AC state and runs a composite eGPU detector. Changes arrive through `udevadm monitor` (power_supply / pci / drm subsystems) with debouncing; polling is used as a fallback.
 2. **Launch** — the frontend subscribes to Steam events (`GameActionTaskChange` at `SynchronizingCloud`/`CreatingProcess`, `GameActionStart`, `AppLifetimeNotifications`) and forwards them to the backend without awaiting. The backend session state machine deduplicates signals, snapshots the current configs, and applies the active profile's preset from its manifest in milliseconds.
-3. **Runtime** — on a profile change, the running game's preset is re-applied immediately.
 4. **Exit** — when the game ends (event or stale-session detection), the pre-session configs are restored.
 
 ## Installation
