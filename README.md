@@ -4,8 +4,6 @@ A [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) plugin for t
 
 Play on battery with low/medium settings, docked with high settings, on an eGPU with ultra — the right config is in place before the game's engine boots, and your own settings are restored when the game exits.
 
-![Launch screen with the optional settings-template indicator](docs/launch-screen-bright.png)
-
 ## Features
 
 - **Three power profiles** — `battery`, `ac`, `egpu`. The profile is computed live: eGPU connected → `egpu`, plugged in → `ac`, otherwise `battery`.
