@@ -1,6 +1,6 @@
 # Decky Settings Changer
 
-A [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) plugin for the Steam Deck that automatically switches a game's configuration files between saved presets based on the current **power profile** — Battery, AC, or eGPU — without delaying game launch.
+A [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) plugin for the SteamOS Devices that automatically switches a game's configuration files between saved presets based on the current **power profile** — Battery, AC, or eGPU — without delaying game launch.
 
 Play on battery with low/medium settings, docked with high settings, on an eGPU with ultra — the right config is in place before the game's engine boots, and your own settings are restored when the game exits.
 
