@@ -1,7 +1,6 @@
 {
   "name": "Decky Settings Changer",
   "author": "s.golovkin",
-  "flags": ["debug"],
   "api_version": 1,
   "publish": {
     "tags": ["settings", "automation", "steam-deck"],
